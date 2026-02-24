@@ -1,4 +1,7 @@
 
+# Rust build artifacts
+target/
+
 # Claude Code local configuration files
 .claude/settings.local.json
 
