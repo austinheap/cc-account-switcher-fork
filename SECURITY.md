@@ -6,76 +6,76 @@
 
 | Threat | Vector | Mitigation |
 |--------|--------|------------|
-| Process table snooping | `security -w` exposes credentials in `ps` output | Pass credentials via stdin/fd, not CLI args |
-| Plaintext file access | Same-user processes can read `~/.claude/.credentials.json` | gpg encryption on Linux/WSL; Keychain on macOS |
-| Shell memory persistence | Credential variables persist after use | Zero out and unset variables; trap handlers |
-| Core dump exposure | Crash dumps may contain credential data | Variable cleanup reduces window |
+| Process table snooping | Credentials visible in `ps` output | `keyring` crate calls OS APIs directly; credentials never passed as CLI args or env vars |
+| Plaintext file access | Same-user processes read credential files | Credentials stored exclusively in OS-native encrypted stores (Keychain / Credential Manager / kernel keyring) |
+| Memory persistence | Credential strings linger in heap after use | Rust ownership model; credential `String`s dropped at end of scope; no global credential cache |
+| Core dump exposure | Crash dumps contain credential data | Credentials held in local variables only; scope is minimized to the switch operation |
 
-### Symlink Attacks
-
-| Threat | Vector | Mitigation |
-|--------|--------|------------|
-| Credential redirection | Replace credential file with symlink to attacker-controlled path | Check `[[ -L path ]]` before all reads/writes; refuse symlinks |
-| Config redirection | Replace config file with symlink | Same symlink check on all paths |
-| Backup directory hijack | Replace backup dir with symlink to exfiltrate data | Validate directory is not a symlink |
-
-### Supply Chain
+### State Corruption
 
 | Threat | Vector | Mitigation |
 |--------|--------|------------|
-| Malicious jq binary | Attacker places trojan `jq` earlier in `$PATH` | Resolve `jq` to absolute path at startup; validate location |
-| Dependency confusion | Wrong version of `jq` with different behavior | Pin expected behavior; validate outputs |
+| Interrupted switch | Process killed mid-switch leaves files inconsistent | `SwitchLock` released by `Drop` (runs even on panic); state files written atomically; `verify_state_consistency()` detects and surfaces desync on next run |
+| Concurrent switches | Two `ccswitch` invocations race on the same files | Exclusive `fd-lock` on `.switch.lock`; second invocation blocks until first completes |
+| Desync between state files | `sequence.json` and `.claude.json` diverge after a partial write | `verify_state_consistency()` aborts the switch and prints which file disagrees before any writes |
 
-### Race Conditions
+### Path-Based Attacks
 
 | Threat | Vector | Mitigation |
 |--------|--------|------------|
-| Interrupted switch | SIGINT during `perform_switch` leaves inconsistent state | Trap handlers; atomic writes; rollback on failure |
-| TOCTOU on file checks | File changes between check and use | Minimize window; use atomic operations |
-| Concurrent script execution | Two instances modifying same files | File locking on sequence.json (future) |
+| Path traversal via email | Email like `../../etc/passwd` used in a file path | `FileCredentialStore` (test backend only) sanitizes email characters; production backend uses `keyring` service names (not filesystem paths) |
+| Symlink to config/sequence | Replace state file with symlink to redirect writes | Atomic `NamedTempFile::persist()` writes to the same directory; the rename is atomic at the OS level |
 
 ## Platform-Specific Security
 
 ### macOS
 
-- **Credential storage**: macOS Keychain via `security` command
-- **Protection level**: Keychain is encrypted at rest; access control via macOS authorization
-- **Known issue**: `security -w` flag exposes credential in process table (Finding #1)
-- **Post-fix**: Credentials passed via stdin to `security` commands
+- **Credential storage**: macOS Keychain via the `keyring` crate (Security framework)
+- **Service names**: `"Claude Code-credentials"` (active), `"Claude Code-Account-{n}-{email}"` (per-account slots)
+- **Account parameter**: System username — identical for read and write (fixes the original bash asymmetry bug)
+- **Access control**: Keychain entries are encrypted at rest; access requires user authorization
+
+### Windows
+
+- **Credential storage**: Windows Credential Manager via the `keyring` crate
+- **Service names**: Same naming scheme as macOS
+- **Protection level**: Credentials encrypted by DPAPI tied to the user account
 
 ### Linux
 
-- **Credential storage**: gpg-encrypted files in `~/.claude-switch-backup/credentials/`
-- **Protection level**: Symmetric gpg encryption + file permissions (600) + directory permissions (700)
-- **Pre-fix state**: Plaintext JSON files with 600 permissions only (Finding #2)
-- **Encryption**: `gpg --symmetric --cipher-algo AES256` with passphrase derived from system identity
-
-### WSL (Windows Subsystem for Linux)
-
-- **Credential storage**: Same as Linux (gpg-encrypted)
-- **Additional risk**: Windows processes can access WSL filesystem via `\\wsl$\` path
-- **Mitigation**: Display security warning on first use (Finding #9)
-- **Recommendation**: Users should be aware that Windows-side malware can access WSL files
+- **Credential storage**: Kernel keyring via `linux-keyutils` — no daemon required
+- **Protection level**: Kernel keyring entries are accessible only to the owning user session; cleared on logout
+- **No plaintext files**: Unlike the previous bash implementation, no gpg-encrypted files are used
 
 ## Security Design Decisions
 
-1. **stdin over CLI args**: Credentials must never appear as command-line arguments. All credential transfer uses stdin or file descriptors.
+1. **OS credential stores only**: No plaintext or encrypted credential files on disk.
+   The `keyring` crate delegates to the platform's native secure store.
 
-2. **umask 077**: Set at script entry to ensure all created files/directories are owner-only by default.
+2. **No CLI argument exposure**: Credentials are read and written through the `keyring`
+   API, never passed as command-line arguments or environment variables.
 
-3. **No symlinks**: The script refuses to operate on symlinked credential or config files. This prevents symlink-based redirection attacks.
+3. **Atomic state writes**: `config::atomic_write()` uses `NamedTempFile::persist()`,
+   which performs an atomic rename. A crash mid-write leaves the previous file intact.
 
-4. **Atomic writes**: All file modifications use a temp-file-then-rename pattern to prevent data loss from interruptions.
+4. **RAII lock**: `SwitchLock` holds an `fd-lock` write guard. The guard is released
+   by Rust's drop semantics whether the switch succeeds, fails, or panics — no EXIT
+   trap required.
 
-5. **Credential lifetime**: Credential variables are zeroed and unset immediately after use. Trap handlers ensure cleanup on unexpected exit.
+5. **Consistency check before writes**: `verify_state_consistency()` compares the
+   active account in `sequence.json` and `.claude.json` before any credential
+   operations. If they disagree it aborts with a clear error rather than writing
+   credentials to the wrong account slot.
 
-6. **Absolute tool paths**: External tools like `jq` are resolved to absolute paths at startup to prevent PATH-based supply chain attacks.
-
-7. **Path sanitization**: Email addresses used in file paths are validated to reject traversal characters (`/`, `..`, null bytes).
+6. **Test isolation**: The `CCSWITCH_HOME`, `CCSWITCH_CLAUDE_DIR`, and
+   `CCSWITCH_CREDENTIAL_BACKEND` environment variables redirect all paths and the
+   credential backend away from real user data. Integration tests use
+   `CCSWITCH_KEYRING_PREFIX` to namespace entries and a `Drop`-based guard to
+   delete them on completion.
 
 ## Reporting Vulnerabilities
 
-If you discover a security vulnerability in cc-account-switcher, please report it responsibly:
+If you discover a security vulnerability in ccswitch, please report it responsibly:
 
 1. **Do not** open a public GitHub issue for security vulnerabilities
 2. Contact the maintainer privately via GitHub Security Advisories
