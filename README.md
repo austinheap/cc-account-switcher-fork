@@ -1,167 +1,112 @@
-# Multi-Account Switcher for Claude Code
+# ccswitch
 
-A simple tool to manage and switch between multiple Claude Code accounts on macOS, Linux, and WSL.
+Multi-account switcher for Claude Code. Manages and switches between multiple
+Claude Code authentication credentials.
+
+Compiles to a single native binary — no bash, no `jq`, no `gpg` required.
 
 ## Features
 
 - **Multi-account management**: Add, remove, and list Claude Code accounts
-- **Quick switching**: Switch between accounts with simple commands
-- **Cross-platform**: Works on macOS, Linux, and WSL
-- **Secure storage**: Uses system keychain (macOS) or gpg-encrypted files (Linux/WSL)
-- **Settings preservation**: Only switches authentication -- your themes, settings, and preferences remain unchanged
-- **Atomic operations**: File writes use temp+rename pattern to prevent data loss
-- **Signal handling**: Graceful cleanup on interruption during account switch
-- **Symlink protection**: Refuses to operate on symlinked credential or config files
+- **Quick switching**: Switch to the next account in rotation or a specific one by email
+- **Cross-platform**: macOS, Linux, and Windows (native binary, no WSL required)
+- **Native credential storage**: macOS Keychain, Windows Credential Manager,
+  Linux kernel keyring — no plaintext credential files
+- **Settings preservation**: Only authentication credentials are switched;
+  themes, settings, and preferences remain unchanged
+- **Atomic operations**: All config writes use temp-file + rename
+- **Safe concurrency**: Exclusive file lock prevents two simultaneous switches
+- **State consistency**: Aborts if `sequence.json` and `.claude.json` disagree
+  before writing anything
 
 ## Installation
 
-Download the script directly:
+### From source
 
 ```bash
-curl -O https://raw.githubusercontent.com/ming86/cc-account-switcher/main/ccswitch.sh
-chmod +x ccswitch.sh
+cargo build --release --manifest-path fork/Cargo.toml
+# binary at fork/target/release/ccswitch
 ```
+
+Pre-built binaries are provided in GitHub Releases for:
+- `aarch64-apple-darwin` (Apple Silicon)
+- `x86_64-apple-darwin` (Intel Mac)
+- `x86_64-unknown-linux-gnu`
+- `x86_64-pc-windows-msvc`
 
 ## Usage
 
-### Basic Commands
-
 ```bash
-# Add current account to managed accounts
-./ccswitch.sh --add-account
+# Add the currently active Claude Code account
+ccswitch add-account
 
-# List all managed accounts
-./ccswitch.sh --list
+# Add a specific account by email
+ccswitch add-account --email user@example.com
 
-# Switch to next account in sequence
-./ccswitch.sh --switch
+# List all configured accounts
+ccswitch list
 
-# Switch to specific account by number or email
-./ccswitch.sh --switch-to 2
-./ccswitch.sh --switch-to user2@example.com
+# Switch to the next account in rotation
+ccswitch switch
+
+# Switch to a specific account
+ccswitch switch-to user@example.com
 
 # Remove an account
-./ccswitch.sh --remove-account user2@example.com
+ccswitch remove-account user@example.com
 
-# Show help
-./ccswitch.sh --help
+# Check / repair state desync
+ccswitch repair
 ```
 
-### First Time Setup
+### First-time setup
 
-1. **Log into Claude Code** with your first account (make sure you're actively logged in)
-2. Run `./ccswitch.sh --add-account` to add it to managed accounts
-3. **Log out** and log into Claude Code with your second account
-4. Run `./ccswitch.sh --add-account` again
-5. Now you can switch between accounts with `./ccswitch.sh --switch`
-6. **Important**: After each switch, restart Claude Code to use the new authentication
+1. Log into Claude Code with your first account
+2. Run `ccswitch add-account`
+3. Log out and log in with your second account
+4. Run `ccswitch add-account`
+5. Use `ccswitch switch` to rotate between them
 
-> **What gets switched:** Only your authentication credentials change. Your themes, settings, preferences, and chat history remain exactly the same.
+> After each switch, restart Claude Code for the new credentials to take effect.
 
 ## Requirements
 
-- Bash 4.4+
-- `jq` (JSON processor)
-- `gpg` (Linux/WSL only, for credential encryption)
+No runtime dependencies. The binary links statically against the platform
+credential APIs:
 
-### Installing Dependencies
-
-**macOS:**
-
-```bash
-brew install jq
-```
-
-**Ubuntu/Debian:**
-
-```bash
-sudo apt install jq gnupg
-```
-
-**Fedora/RHEL:**
-
-```bash
-sudo dnf install jq gnupg2
-```
+- **macOS**: Security framework (Keychain) — built into the OS
+- **Windows**: Credential Manager — built into the OS
+- **Linux**: kernel keyring via `linux-keyutils` — available on any Linux kernel ≥ 2.6.10
 
 ## How It Works
 
-The switcher stores account authentication data separately:
+`ccswitch` maintains two state files:
 
-- **macOS**: Credentials in Keychain (via stdin, not CLI args), OAuth info in `~/.claude-switch-backup/`
-- **Linux**: gpg-encrypted credentials and OAuth info in `~/.claude-switch-backup/` with restricted permissions
-- **WSL**: Same as Linux, with additional security warnings about Windows-side visibility
+- `~/.claude-switch-backup/sequence.json` — ordered list of registered accounts
+  and which one is currently active
+- `~/.claude/.claude.json` — Claude Code's own config file (active account email)
 
-When switching accounts, it:
+On each switch:
 
-1. Backs up the current account's authentication data
-2. Restores the target account's authentication data
-3. Updates Claude Code's authentication files
-4. All writes are atomic (temp file + rename)
+1. Verifies `sequence.json` and `.claude.json` agree on the current account
+2. Acquires an exclusive file lock (prevents concurrent switches)
+3. Reads the current active credentials from the OS credential store
+4. Writes them to the current account's named credential slot
+5. Reads the target account's credentials from its named slot
+6. Writes them as the new active credentials
+7. Updates both state files atomically
 
-## Security Notes
+## Security
 
-- **macOS**: Credentials stored in macOS Keychain; passed via stdin to avoid process table exposure
-- **Linux**: Credentials encrypted with gpg (AES-256); stored with 600 file permissions in 700 directories
-- **WSL**: Same encryption as Linux; a warning is displayed about Windows-side filesystem access via `\\wsl$\`
-- All file operations use atomic writes (temp file + mv) to prevent corruption
-- Email-derived file paths are sanitized against path traversal
-- Symlinked credential and config files are rejected
-- `umask 077` is set at script entry to ensure restrictive default permissions
-- External tools resolved to absolute paths to prevent supply chain attacks
+See [SECURITY.md](SECURITY.md) for the full threat model.
 
-See [SECURITY.md](SECURITY.md) for the full threat model and security design.
-
-## Platform-Specific Notes
-
-### macOS
-
-- Uses macOS Keychain for credential storage
-- Requires no additional encryption tools
-- Credentials never appear in process table
-
-### Linux
-
-- Requires `gpg` for credential encryption
-- Credentials encrypted with AES-256 symmetric encryption
-- File permissions (600) and directory permissions (700) as secondary protection
-
-### WSL
-
-- Same security model as Linux
-- **Warning**: Windows processes can access WSL files via `\\wsl$\` -- be aware of Windows-side security
-- A warning is displayed on first use to inform users of this risk
-
-## Troubleshooting
-
-### If a switch fails
-
-- Check that you have accounts added: `./ccswitch.sh --list`
-- Verify Claude Code is closed before switching
-- Try switching back to your original account
-
-### If you can't add an account
-
-- Make sure you're logged into Claude Code first
-- Check that you have `jq` installed
-- On Linux/WSL, verify `gpg` is installed: `gpg --version`
-- Verify you have write permissions to your home directory
-
-### If Claude Code doesn't recognize the new account
-
-- Make sure you restarted Claude Code after switching
-- Check the current account: `./ccswitch.sh --list` (look for "(active)")
-
-## Cleanup/Uninstall
-
-To stop using this tool and remove all data:
-
-1. Note your current active account: `./ccswitch.sh --list`
-2. Remove the backup directory: `rm -rf ~/.claude-switch-backup`
-3. Delete the script: `rm ccswitch.sh`
-
-Your current Claude Code login will remain active.
+Key properties:
+- Credentials stored in OS-native encrypted stores, never in plaintext files
+- No credentials passed as CLI arguments (not visible in `ps` output)
+- All config/sequence file writes are atomic (temp file + rename)
+- Exclusive lock prevents partial-switch state from concurrent invocations
+- State consistency check prevents writing to wrong account slot after desync
 
 ## License
 
-MIT License - see LICENSE file for details
+MIT License — see [LICENSE](LICENSE) for details.

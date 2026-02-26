@@ -1,0 +1,46 @@
+[package]
+name = "ccswitch"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-account switcher for Claude Code"
+license = "MIT"
+
+[[bin]]
+name = "ccswitch"
+path = "src/main.rs"
+
+[features]
+# Use keyring::mock instead of the real OS credential store.
+# Tests error handling and service-name construction via error messages.
+# Does NOT test roundtrips (mock is EntryOnly — no cross-entry persistence).
+# Do NOT combine with keyring-integration in the same test run.
+keyring-mock = []
+
+# Run integration tests against the real OS credential store using
+# test-namespaced service names (CCSWITCH_KEYRING_PREFIX).
+# Requires a live credential store daemon on Linux (gnome-keyring or kwallet).
+# Do NOT combine with keyring-mock in the same test run.
+keyring-integration = []
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+fd-lock = "4"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.31"
+tempfile = "3"
+thiserror = "1"
+whoami = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
